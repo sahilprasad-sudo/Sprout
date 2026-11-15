@@ -1,5 +1,6 @@
 import FirebaseAuth
 import FirebaseFirestore
+import FirebaseStorage
 import Foundation
 
 struct CloudItemPayload: Sendable {
@@ -33,9 +34,35 @@ struct CloudProfilePayload: Sendable {
     let dietaryPreference: String?
 }
 
+struct CloudCookingCommentPayload: Sendable {
+    let id: UUID
+    let authorName: String
+    let text: String
+    let createdAt: Date
+}
+
+struct CloudCookingPostPayload: Sendable {
+    let id: UUID
+    let authorId: String
+    let authorName: String
+    let title: String
+    let caption: String
+    let tag: String
+    let cookingTime: String
+    let photoURL: String?
+    let placeholderEmoji: String
+    let accentHex: String
+    let likeCount: Int
+    let likedBy: [String]
+    let shareCount: Int
+    let createdAt: Date
+    let comments: [CloudCookingCommentPayload]
+}
+
 final class FirebaseService {
     private var auth: Auth { Auth.auth() }
     private var db: Firestore { Firestore.firestore() }
+    private var storage: Storage { Storage.storage() }
 
     var currentUser: User? {
         auth.currentUser
@@ -225,6 +252,156 @@ final class FirebaseService {
 
         if let user = auth.currentUser {
             try await user.delete()
+        }
+    }
+
+    // MARK: - Cooking Feed (Firebase Storage + Firestore)
+
+    func uploadCookingPhoto(postID: UUID, data: Data) async throws -> String {
+        let ref = storage.reference().child("cooking_posts/\(postID.uuidString).jpg")
+        let metadata = StorageMetadata()
+        metadata.contentType = "image/jpeg"
+        _ = try await ref.putDataAsync(data, metadata: metadata)
+        let url = try await ref.downloadURL()
+        return url.absoluteString
+    }
+
+    func upsertCookingPost(
+        postID: UUID,
+        authorId: String,
+        authorName: String,
+        title: String,
+        caption: String,
+        tag: String,
+        cookingTime: String,
+        photoURL: String?,
+        placeholderEmoji: String,
+        accentHex: String,
+        likeCount: Int,
+        likedBy: [String],
+        shareCount: Int,
+        createdAt: Date
+    ) async throws {
+        var data: [String: Any] = [
+            "id": postID.uuidString,
+            "authorId": authorId,
+            "authorName": authorName,
+            "title": title,
+            "caption": caption,
+            "tag": tag,
+            "cookingTime": cookingTime,
+            "placeholderEmoji": placeholderEmoji,
+            "accentHex": accentHex,
+            "likeCount": likeCount,
+            "likedBy": likedBy,
+            "shareCount": shareCount,
+            "createdAt": Timestamp(date: createdAt)
+        ]
+        if let photoURL {
+            data["photoURL"] = photoURL
+        }
+        try await db.collection("cooking_posts").document(postID.uuidString).setData(data, merge: true)
+    }
+
+    func fetchCookingPosts() async throws -> [CloudCookingPostPayload] {
+        let snapshot = try await db.collection("cooking_posts")
+            .order(by: "createdAt", descending: true)
+            .getDocuments()
+
+        var posts: [CloudCookingPostPayload] = []
+        for doc in snapshot.documents {
+            let d = doc.data()
+            guard let postID = UUID(uuidString: d["id"] as? String ?? doc.documentID) else { continue }
+
+            let commentsSnapshot = try await doc.reference.collection("comments")
+                .order(by: "createdAt")
+                .getDocuments()
+
+            var comments: [CloudCookingCommentPayload] = []
+            for cDoc in commentsSnapshot.documents {
+                let cData = cDoc.data()
+                guard let commentID = UUID(uuidString: cData["id"] as? String ?? cDoc.documentID) else { continue }
+                comments.append(
+                    CloudCookingCommentPayload(
+                        id: commentID,
+                        authorName: cData["authorName"] as? String ?? "Sprout User",
+                        text: cData["text"] as? String ?? "",
+                        createdAt: (cData["createdAt"] as? Timestamp)?.dateValue() ?? Date()
+                    )
+                )
+            }
+
+            posts.append(
+                CloudCookingPostPayload(
+                    id: postID,
+                    authorId: d["authorId"] as? String ?? "",
+                    authorName: d["authorName"] as? String ?? "Sprout User",
+                    title: d["title"] as? String ?? "Homemade Dish",
+                    caption: d["caption"] as? String ?? "",
+                    tag: d["tag"] as? String ?? "Dinner",
+                    cookingTime: d["cookingTime"] as? String ?? "",
+                    photoURL: d["photoURL"] as? String,
+                    placeholderEmoji: d["placeholderEmoji"] as? String ?? "🍲",
+                    accentHex: d["accentHex"] as? String ?? "#10B981",
+                    likeCount: d["likeCount"] as? Int ?? 0,
+                    likedBy: d["likedBy"] as? [String] ?? [],
+                    shareCount: d["shareCount"] as? Int ?? 0,
+                    createdAt: (d["createdAt"] as? Timestamp)?.dateValue() ?? Date(),
+                    comments: comments
+                )
+            )
+        }
+        return posts
+    }
+
+    func toggleCookingPostLike(postID: UUID, likerID: String, isLiked: Bool) async throws {
+        let ref = db.collection("cooking_posts").document(postID.uuidString)
+        let delta: Int64 = isLiked ? 1 : -1
+        let likedByUpdate = isLiked
+            ? FieldValue.arrayUnion([likerID])
+            : FieldValue.arrayRemove([likerID])
+        try await ref.updateData([
+            "likeCount": FieldValue.increment(delta),
+            "likedBy": likedByUpdate
+        ])
+    }
+
+    func addCookingComment(
+        postID: UUID,
+        commentID: UUID,
+        authorName: String,
+        text: String,
+        createdAt: Date
+    ) async throws {
+        let ref = db.collection("cooking_posts").document(postID.uuidString)
+            .collection("comments").document(commentID.uuidString)
+        let data: [String: Any] = [
+            "id": commentID.uuidString,
+            "authorName": authorName,
+            "text": text,
+            "createdAt": Timestamp(date: createdAt)
+        ]
+        try await ref.setData(data)
+    }
+
+    func incrementCookingPostShare(postID: UUID) async throws {
+        let ref = db.collection("cooking_posts").document(postID.uuidString)
+        try await ref.updateData([
+            "shareCount": FieldValue.increment(Int64(1))
+        ])
+    }
+
+    func deleteCookingPost(postID: UUID, hasPhoto: Bool) async throws {
+        let postRef = db.collection("cooking_posts").document(postID.uuidString)
+        let commentsSnapshot = try await postRef.collection("comments").getDocuments()
+        for cDoc in commentsSnapshot.documents {
+            try? await cDoc.reference.delete()
+        }
+        try await postRef.delete()
+
+        if hasPhoto {
+            let storageRef = storage.reference().child("cooking_posts/\(postID.uuidString).jpg")
+            try? await storageRef.delete()
         }
     }
 }

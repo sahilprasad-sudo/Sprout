@@ -18,6 +18,6 @@ struct MyApp: App {
         WindowGroup {
             ContentView()
         }
-        .modelContainer(for: [PantryList.self, GroceryItem.self, StoredChatMessage.self])
+        .modelContainer(for: [PantryList.self, GroceryItem.self, StoredChatMessage.self, CookingPost.self, CookingComment.self])
     }
 }

@@ -33,8 +33,6 @@ struct HomeView: View {
                 .padding(.top, 10)
                 .padding(.bottom, 110)
             }
-
-            floatingBottomBar
         }
         .sheet(isPresented: $showNewListSheet) {
             newListSheet
@@ -491,68 +489,6 @@ struct HomeView: View {
                 .transition(.opacity.combined(with: .move(edge: .bottom)))
             }
         }
-    }
-
-    // MARK: - Floating Bottom Bar
-
-    private var floatingBottomBar: some View {
-        HStack(spacing: 24) {
-            Button {
-                // Already on Home
-            } label: {
-                VStack(spacing: 3) {
-                    Image(systemName: "house.fill")
-                        .font(.system(size: 18, weight: .semibold))
-                    Text("Home")
-                        .font(.system(size: 10, weight: .medium))
-                }
-                .foregroundStyle(Color(hex: "#059669"))
-            }
-            .buttonStyle(.plain)
-
-            Button(action: onOpenAI) {
-                HStack(spacing: 8) {
-                    Image(systemName: "sparkles")
-                        .font(.system(size: 17, weight: .bold))
-                    Text("Ask AI")
-                        .font(.subheadline.weight(.bold))
-                }
-                .foregroundStyle(.white)
-                .padding(.horizontal, 22)
-                .padding(.vertical, 13)
-                .background(
-                    LinearGradient(
-                        colors: [Color(hex: "#10B981"), Color(hex: "#059669")],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    ),
-                    in: Capsule()
-                )
-                .matchedGeometryEffect(id: "aiButton", in: namespace)
-                .shadow(color: Color(hex: "#10B981").opacity(0.35), radius: 12, y: 5)
-            }
-            .buttonStyle(.plain)
-
-            Button(action: onOpenCart) {
-                VStack(spacing: 3) {
-                    Image(systemName: "checklist")
-                        .font(.system(size: 18, weight: .semibold))
-                    Text("My List")
-                        .font(.system(size: 10, weight: .medium))
-                }
-                .foregroundStyle(.secondary)
-            }
-            .buttonStyle(.plain)
-        }
-        .padding(.horizontal, 24)
-        .padding(.vertical, 10)
-        .background(.ultraThinMaterial, in: Capsule())
-        .overlay(
-            Capsule()
-                .stroke(Color.primary.opacity(0.08), lineWidth: 1)
-        )
-        .shadow(color: .black.opacity(0.08), radius: 16, y: 6)
-        .padding(.bottom, 8)
     }
 
     // MARK: - New List Sheet

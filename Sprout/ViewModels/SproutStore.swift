@@ -15,6 +15,9 @@ final class SproutStore {
     var lists: [PantryList] = []
     var activeListID: UUID?
     var messages: [StoredChatMessage] = []
+    var cookingPosts: [CookingPost] = []
+    var isSyncingCookingFeed: Bool = false
+    var cookingFeedError: String?
 
     // MARK: - User Account & Preferences
 
@@ -187,6 +190,8 @@ final class SproutStore {
 
         let msgDescriptor = FetchDescriptor<StoredChatMessage>(sortBy: [SortDescriptor(\.timestamp)])
         messages = (try? context.fetch(msgDescriptor)) ?? []
+
+        loadCookingPosts(in: context)
 
         if let user = firebase.currentUser {
             firebaseUID = user.uid
@@ -657,11 +662,335 @@ final class SproutStore {
             }
             lists.removeAll()
             messages.removeAll()
+            cookingPosts.removeAll()
             activeListID = nil
             errorMessage = nil
             signOut()
             householdSize = 2
             dietaryPreference = .all
+        }
+    }
+
+    // MARK: - Cooking Feed
+
+    private var cookingActorID: String {
+        if let uid = firebaseUID, !uid.isEmpty {
+            return uid
+        }
+        let key = "sprout_device_actor_id"
+        if let existing = UserDefaults.standard.string(forKey: key), !existing.isEmpty {
+            return existing
+        }
+        let generated = UUID().uuidString
+        UserDefaults.standard.set(generated, forKey: key)
+        return generated
+    }
+
+    private func loadCookingPosts(in context: ModelContext) {
+        let descriptor = FetchDescriptor<CookingPost>(sortBy: [SortDescriptor(\.createdAt, order: .reverse)])
+        let fetched = (try? context.fetch(descriptor)) ?? []
+        if fetched.isEmpty {
+            seedCookingPosts(in: context)
+        } else {
+            cookingPosts = fetched
+        }
+        Task { await fetchCookingFeed() }
+    }
+
+    private func seedCookingPosts(in context: ModelContext) {
+        let now = Date()
+        let post1 = CookingPost(
+            authorName: "Ananya Sharma",
+            title: "Paneer Butter Masala & Garlic Naan",
+            caption: "Slow-simmered tomato-cashew gravy with a generous dollop of white butter and roasted kasuri methi. Weekend dinner sorted!",
+            tag: "Dinner",
+            cookingTime: "35 mins",
+            placeholderEmoji: "🍛",
+            accentHex: "#F97316",
+            likeCount: 18,
+            isLiked: false,
+            shareCount: 4,
+            createdAt: now.addingTimeInterval(-3600 * 3)
+        )
+        let comment1 = CookingComment(
+            authorName: "Rohan",
+            text: "Kasuri methi at the end makes all the difference!",
+            createdAt: now.addingTimeInterval(-3600 * 2),
+            post: post1
+        )
+        let comment2 = CookingComment(
+            authorName: "Meera",
+            text: "Looks delicious! Did you use fresh paneer?",
+            createdAt: now.addingTimeInterval(-3600 * 1),
+            post: post1
+        )
+
+        let post2 = CookingPost(
+            authorName: "Kabir Verma",
+            title: "Crispy Kanda Poha with Sev",
+            caption: "Morning tiffin prep in 12 minutes — mustard seeds, curry leaves, roasted peanuts, and a squeeze of fresh nimbu.",
+            tag: "Breakfast",
+            cookingTime: "12 mins",
+            placeholderEmoji: "🥣",
+            accentHex: "#F59E0B",
+            likeCount: 11,
+            isLiked: true,
+            shareCount: 2,
+            createdAt: now.addingTimeInterval(-3600 * 10)
+        )
+
+        let post3 = CookingPost(
+            authorName: "Priya Nair",
+            title: "Adrak Elaichi Masala Chai",
+            caption: "Crushed fresh ginger and green cardamom boiled with Assam CTC and full-cream milk. Perfect rainy evening cup.",
+            tag: "Snacks",
+            cookingTime: "10 mins",
+            placeholderEmoji: "🫖",
+            accentHex: "#10B981",
+            likeCount: 24,
+            isLiked: false,
+            shareCount: 6,
+            createdAt: now.addingTimeInterval(-3600 * 24)
+        )
+
+        context.insert(post1)
+        context.insert(comment1)
+        context.insert(comment2)
+        context.insert(post2)
+        context.insert(post3)
+        saveContext()
+        cookingPosts = [post1, post2, post3]
+    }
+
+    func fetchCookingFeed() async {
+        guard !isSyncingCookingFeed, let context = modelContext else { return }
+        isSyncingCookingFeed = true
+        cookingFeedError = nil
+        defer { isSyncingCookingFeed = false }
+
+        do {
+            let cloudPosts = try await firebase.fetchCookingPosts()
+            guard !cloudPosts.isEmpty else { return }
+
+            let actorID = cookingActorID
+            let existingByID = Dictionary(uniqueKeysWithValues: cookingPosts.map { ($0.id, $0) })
+
+            var updatedPosts: [CookingPost] = []
+            var cloudIDs = Set<UUID>()
+
+            for cPost in cloudPosts {
+                cloudIDs.insert(cPost.id)
+                let likedByMe = cPost.likedBy.contains(actorID)
+
+                if let existing = existingByID[cPost.id] {
+                    existing.authorId = cPost.authorId
+                    existing.authorName = cPost.authorName
+                    existing.title = cPost.title
+                    existing.caption = cPost.caption
+                    existing.tag = cPost.tag
+                    existing.cookingTime = cPost.cookingTime
+                    existing.photoURL = cPost.photoURL
+                    existing.placeholderEmoji = cPost.placeholderEmoji
+                    existing.accentHex = cPost.accentHex
+                    existing.likeCount = cPost.likeCount
+                    existing.isLiked = likedByMe
+                    existing.shareCount = cPost.shareCount
+
+                    let existingCommentIDs = Set(existing.comments.map(\.id))
+                    for cComment in cPost.comments where !existingCommentIDs.contains(cComment.id) {
+                        let newComment = CookingComment(
+                            id: cComment.id,
+                            authorName: cComment.authorName,
+                            text: cComment.text,
+                            createdAt: cComment.createdAt,
+                            post: existing
+                        )
+                        context.insert(newComment)
+                        existing.comments.append(newComment)
+                    }
+                    updatedPosts.append(existing)
+                } else {
+                    let newPost = CookingPost(
+                        id: cPost.id,
+                        authorId: cPost.authorId,
+                        authorName: cPost.authorName,
+                        title: cPost.title,
+                        caption: cPost.caption,
+                        tag: cPost.tag,
+                        cookingTime: cPost.cookingTime,
+                        photoURL: cPost.photoURL,
+                        placeholderEmoji: cPost.placeholderEmoji,
+                        accentHex: cPost.accentHex,
+                        likeCount: cPost.likeCount,
+                        isLiked: likedByMe,
+                        shareCount: cPost.shareCount,
+                        createdAt: cPost.createdAt
+                    )
+                    context.insert(newPost)
+                    for cComment in cPost.comments {
+                        let comment = CookingComment(
+                            id: cComment.id,
+                            authorName: cComment.authorName,
+                            text: cComment.text,
+                            createdAt: cComment.createdAt,
+                            post: newPost
+                        )
+                        context.insert(comment)
+                        newPost.comments.append(comment)
+                    }
+                    updatedPosts.append(newPost)
+                }
+            }
+
+            for existing in cookingPosts where !cloudIDs.contains(existing.id) && existing.authorId.isEmpty {
+                context.delete(existing)
+            }
+
+            let unsyncedLocal = cookingPosts.filter { !cloudIDs.contains($0.id) && !$0.authorId.isEmpty }
+            let combined = (unsyncedLocal + updatedPosts).sorted { $0.createdAt > $1.createdAt }
+            saveContext()
+
+            withAnimation(.spring(response: 0.4, dampingFraction: 0.85)) {
+                cookingPosts = combined
+            }
+        } catch {
+            cookingFeedError = error.localizedDescription
+        }
+    }
+
+    func createCookingPost(
+        title: String,
+        caption: String,
+        tag: String,
+        cookingTime: String,
+        photoData: Data?
+    ) {
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanCaption = caption.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanTitle.isEmpty, let context = modelContext else { return }
+
+        let author = userName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "You" : userName
+        let categoryEmoji = CookingCategory(rawValue: tag)?.emoji ?? "🍲"
+        let actorID = cookingActorID
+
+        let post = CookingPost(
+            authorId: actorID,
+            authorName: author,
+            title: cleanTitle,
+            caption: cleanCaption,
+            tag: tag,
+            cookingTime: cookingTime.trimmingCharacters(in: .whitespacesAndNewlines),
+            photoData: photoData,
+            placeholderEmoji: categoryEmoji,
+            accentHex: "#10B981",
+            createdAt: Date()
+        )
+        context.insert(post)
+        saveContext()
+        withAnimation(.spring(response: 0.4, dampingFraction: 0.82)) {
+            cookingPosts.insert(post, at: 0)
+        }
+
+        Task {
+            do {
+                var uploadedURL: String?
+                if let photoData {
+                    uploadedURL = try await firebase.uploadCookingPhoto(postID: post.id, data: photoData)
+                    post.photoURL = uploadedURL
+                    saveContext()
+                }
+                try await firebase.upsertCookingPost(
+                    postID: post.id,
+                    authorId: actorID,
+                    authorName: post.authorName,
+                    title: post.title,
+                    caption: post.caption,
+                    tag: post.tag,
+                    cookingTime: post.cookingTime,
+                    photoURL: uploadedURL,
+                    placeholderEmoji: post.placeholderEmoji,
+                    accentHex: post.accentHex,
+                    likeCount: post.likeCount,
+                    likedBy: [],
+                    shareCount: post.shareCount,
+                    createdAt: post.createdAt
+                )
+                cookingFeedError = nil
+            } catch {
+                cookingFeedError = "Cloud upload failed: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    func toggleLike(for post: CookingPost) {
+        let newLikedState = !post.isLiked
+        withAnimation(.spring(response: 0.3, dampingFraction: 0.65)) {
+            post.isLiked = newLikedState
+            post.likeCount = max(0, post.likeCount + (newLikedState ? 1 : -1))
+            saveContext()
+        }
+
+        let actorID = cookingActorID
+        let postID = post.id
+        Task {
+            try? await firebase.toggleCookingPostLike(postID: postID, likerID: actorID, isLiked: newLikedState)
+        }
+    }
+
+    func addComment(to post: CookingPost, text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let context = modelContext else { return }
+
+        let author = userName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "You" : userName
+        let comment = CookingComment(
+            authorName: author,
+            text: trimmed,
+            createdAt: Date(),
+            post: post
+        )
+        context.insert(comment)
+        withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
+            post.comments.append(comment)
+            saveContext()
+        }
+
+        let postID = post.id
+        let commentID = comment.id
+        let createdAt = comment.createdAt
+        Task {
+            try? await firebase.addCookingComment(
+                postID: postID,
+                commentID: commentID,
+                authorName: author,
+                text: trimmed,
+                createdAt: createdAt
+            )
+        }
+    }
+
+    func recordShare(for post: CookingPost) {
+        withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
+            post.shareCount += 1
+            saveContext()
+        }
+
+        let postID = post.id
+        Task {
+            try? await firebase.incrementCookingPostShare(postID: postID)
+        }
+    }
+
+    func deleteCookingPost(_ post: CookingPost) {
+        let postID = post.id
+        let hasPhoto = post.photoData != nil || post.photoURL != nil
+        withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+            modelContext?.delete(post)
+            cookingPosts.removeAll { $0.id == postID }
+            saveContext()
+        }
+
+        Task {
+            try? await firebase.deleteCookingPost(postID: postID, hasPhoto: hasPhoto)
         }
     }
 
